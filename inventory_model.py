@@ -535,7 +535,634 @@ df_parameter_check = pd.DataFrame([
     {"Check": "International products", "Value": len(T_international)},
     {"Check": "Unclassified products", "Value": len(unclassified_products)},
     {"Check": "Missing price", "Value": len(missing_price)},
-    {"Check": "Missing holding cost", "Value": len(missing_holding_cost)}])
+    {"Check": "Missing holding cost", "Value": len(missing_holding)},
+])
+
+# ============================================================
+# 11. ANA MODELİN OLUŞTURULMASI
+# ============================================================
+
+print("\n2. Aşama: Matematiksel model kuruluyor...")
+
+model = gp.Model("Minycenter_Inventory_Optimization_Weekly", env=env)
+
+# ============================================================
+# 12. DECISION VARIABLES
+# ============================================================
+
+x = model.addVars(I, J, W, vtype=GRB.INTEGER, lb=0, name="x")
+q = model.addVars(I, J, W, vtype=GRB.INTEGER, lb=0, name="q")
+
+u = model.addVars(S, W, vtype=GRB.BINARY, name="u")
+
+z = model.addVars(J, W, vtype=GRB.INTEGER, lb=0, name="z")
+v = model.addVars(J, W, vtype=GRB.INTEGER, lb=0, name="v")
+
+model.update()
+
+print("\nDeğişkenler oluşturuldu.")
+print("Variable sayısı:", model.NumVars)
+
+# ============================================================
+# 13. OBJECTIVE FUNCTION
+# ============================================================
+
+obj = (
+    gp.quicksum(
+        o.get(s, 0) * u[s, w]
+        for s in S
+        for w in W
+    )
+    +
+    gp.quicksum(
+        p.get(j, 0) * v[j, w]
+        for j in J
+        for w in W
+    )
+    +
+    gp.quicksum(
+        h.get(j, 0) * x[i, j, w]
+        for i in I
+        for j in J
+        for w in W
+    )
+    +
+    gp.quicksum(
+        Pen.get(j, 0) * x[i, j, w]
+        for i in I
+        if i != DEPOT_ID
+        for j in J
+        for w in W
+    )
+)
+
+model.setObjective(obj, GRB.MINIMIZE)
+
+# ============================================================
+# 14. CONSTRAINTS
+# ============================================================
+
+print("\nKısıtlar ekleniyor...")
+
+first_week = W[0]
+
+# ------------------------------------------------------------
+# C1: Store Inventory Balance
+# x_ijw = x_ij(w-1) + q_ijw - Demand_ijw
+# ∀ i>1, j, w>1
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        x[i, j, w] ==
+        x[i, j, w - 1]
+        + q[i, j, w]
+        - Demand.get((i, j, w), 0)
+        for i in I
+        if i != DEPOT_ID
+        for j in J
+        for w in W
+        if w > first_week
+    ),
+    name="C1_store_inventory_balance"
+)
+
+# ------------------------------------------------------------
+# C2: Warehouse Inventory Balance
+# x_1jw = x_1j(w-1) + z_jw - sum_i>1 q_ijw - Demand_1jw
+# ∀ j, w>1
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        x[DEPOT_ID, j, w] ==
+        x[DEPOT_ID, j, w - 1]
+        + z[j, w]
+        - gp.quicksum(q[i, j, w] for i in I if i != DEPOT_ID)
+        - Demand.get((DEPOT_ID, j, w), 0)
+        for j in J
+        for w in W
+        if w > first_week
+    ),
+    name="C2_warehouse_inventory_balance"
+)
+
+# ------------------------------------------------------------
+# C3: Store Inventory Balance for Week 1
+# x_ij1 = Inv_ij0 + q_ij1 - Demand_ij1
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        x[i, j, first_week] ==
+        Inv_0.get((i, j), 0)
+        + q[i, j, first_week]
+        - Demand.get((i, j, first_week), 0)
+        for i in I
+        if i != DEPOT_ID
+        for j in J
+    ),
+    name="C3_store_initial_inventory_balance"
+)
+
+# ------------------------------------------------------------
+# C4: Warehouse Inventory Balance for Week 1
+# x_1j1 = Inv_1j0 + z_j1 - sum_i>1 q_ij1 - Demand_1j1
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        x[DEPOT_ID, j, first_week] ==
+        Inv_0.get((DEPOT_ID, j), 0)
+        + z[j, first_week]
+        - gp.quicksum(q[i, j, first_week] for i in I if i != DEPOT_ID)
+        - Demand.get((DEPOT_ID, j, first_week), 0)
+        for j in J
+    ),
+    name="C4_warehouse_initial_inventory_balance"
+)
+
+# ------------------------------------------------------------
+# C5: Store Capacity Constraint for w>1
+# x_ij(w-1) + q_ijw <= cap_ij
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        x[i, j, w - 1]
+        + q[i, j, w]
+        <= cap.get((i, j), 10**9)
+        for i in I
+        if i != DEPOT_ID
+        for j in J
+        for w in W
+        if w > first_week
+    ),
+    name="C5_store_capacity"
+)
+
+# ------------------------------------------------------------
+# C6: Store Capacity Constraint for Week 1
+# Inv_ij0 + q_ij1 <= cap_ij
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        Inv_0.get((i, j), 0)
+        + q[i, j, first_week]
+        <= cap.get((i, j), 10**9)
+        for i in I
+        if i != DEPOT_ID
+        for j in J
+    ),
+    name="C6_store_initial_capacity"
+)
+
+# ------------------------------------------------------------
+# C7: Warehouse Inventory Capacity Constraint for w>1
+# x_1j(w-1) + z_jw <= cap_1j
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        x[DEPOT_ID, j, w - 1]
+        + z[j, w]
+        <= cap.get((DEPOT_ID, j), 10**9)
+        for j in J
+        for w in W
+        if w > first_week
+    ),
+    name="C7_warehouse_capacity"
+)
+
+# ------------------------------------------------------------
+# C8: Warehouse Inventory Capacity Constraint for Week 1
+# Inv_1j0 + z_j1 <= cap_1j
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        Inv_0.get((DEPOT_ID, j), 0)
+        + z[j, first_week]
+        <= cap.get((DEPOT_ID, j), 10**9)
+        for j in J
+    ),
+    name="C8_warehouse_initial_capacity"
+)
+
+# ------------------------------------------------------------
+# C9: Safety Stock Constraints
+# x_ijw >= ss_ij
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        x[i, j, w] >= ss.get((i, j), 0)
+        for i in I
+        for j in J
+        for w in W
+    ),
+    name="C9_safety_stock"
+)
+
+# Big-M parametresi
+M_j = {
+    j: max(
+        1000,
+        int(
+            df_demand[df_demand["product"] == j]["demand"].sum()
+            + df_ss[df_ss["product"] == j]["safety_stock"].sum()
+            + df_initial[df_initial["product"] == j]["initial_stock"].sum()
+        )
+    )
+    for j in J
+}
+
+# ------------------------------------------------------------
+# C10: Fixed Cost of Supplier
+# v_jw <= M * u_sw
+# If supplier s is not used in week w, no product from that supplier can be ordered.
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        v[j,w] <= M_j[j]*u[s,w]
+        for s in S
+        for j in J_s.get(s, [])
+        for w in W
+    ),
+    name="C10_supplier_fixed_cost"
+)
+model.addConstrs(
+(
+    gp.quicksum(v[j,w] for j in J_s[s])
+    >= u[s,w]
+    for s in S
+    for w in W
+),
+name="supplier_used_if_order"
+)
+# ------------------------------------------------------------
+# C11: No delivery for the warehouse
+# q_1jw = 0
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        q[DEPOT_ID, j, w] == 0
+        for j in J
+        for w in W
+    ),
+    name="C11_no_delivery_for_warehouse"
+)
 
 
+# ------------------------------------------------------------
+# C13: Past orders for products from domestic suppliers
+# z_j1 = Arrival_j1
+# ------------------------------------------------------------
 
+model.addConstrs(
+    (
+        z[j, first_week] == Arrival.get((j, first_week), 0)
+        for j in T_domestic
+    ),
+    name="C13_domestic_past_arrival_week1"
+)
+
+# ------------------------------------------------------------
+# C14: Past orders for products from international suppliers
+# z_j1 = Arrival_j1
+# z_j2 = Arrival_j2
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        z[j, first_week] == Arrival.get((j, first_week), 0)
+        for j in T_international
+    ),
+    name="C14a_international_past_arrival_week1"
+)
+
+if len(W) >= 2:
+    second_week = W[1]
+
+    model.addConstrs(
+        (
+            z[j, second_week] == Arrival.get((j, second_week), 0)
+            for j in T_international
+        ),
+        name="C14b_international_past_arrival_week2"
+    )
+
+# ------------------------------------------------------------
+# C15: Order arrivals for products from domestic suppliers
+# z_jw = v_j(w-1), j in T_domestic, w>1
+# ------------------------------------------------------------
+
+model.addConstrs(
+    (
+        z[j, w] == v[j, w - 1]
+        for j in T_domestic
+        for w in W
+        if w > first_week
+    ),
+    name="C15_domestic_order_arrival"
+)
+
+# ------------------------------------------------------------
+# C16: Order arrivals for products from international suppliers
+# z_jw = v_j(w-2), j in T_international, w>2
+# ------------------------------------------------------------
+
+if len(W) >= 3:
+    model.addConstrs(
+        (
+            z[j, w] == v[j, w - 2]
+            for j in T_international
+            for w in W
+            if w > W[1]
+        ),
+        name="C16_international_order_arrival"
+    )
+
+# ============================================================
+# 15. MODEL SIZE KONTROLÜ
+# ============================================================
+
+model.update()
+
+print("\nModel kısıtları kuruldu.")
+print("Toplam variable sayısı:", model.NumVars)
+print("Toplam constraint sayısı:", model.NumConstrs)
+
+# ============================================================
+# 16. MODELİ ÇÖZME
+# ============================================================
+
+print("\nGurobi çözüme başlıyor...\n")
+
+model.optimize()
+
+# ============================================================
+# 17. SONUÇLARI RAPORLAMA
+# ============================================================
+
+if model.status == GRB.OPTIMAL:
+    print("\nOptimal çözüm bulundu.")
+    print(f"Toplam maliyet: {model.objVal:,.2f} TL")
+
+    print("\nSonuçlar Excel dosyasına aktarılıyor...")
+
+    q_results = [
+        {
+            "Lokasyon": i,
+            "Stok Kodu": j,
+            "Hafta": w,
+            "Siparis_Miktari_q": q[i, j, w].X
+        }
+        for i in I
+        for j in J
+        for w in W
+        if q[i, j, w].X > 0.01
+    ]
+
+    v_results = [
+      {
+          "Stok Kodu": j,
+          "Hafta": w,
+          "Tedarikci_Siparisi_v": v[j, w].X
+      }
+      for j in J
+      for w in W
+      if v[j, w].X > 0.01
+    ]
+
+    z_results = [
+        {
+            "Stok Kodu": j,
+            "Hafta": w,
+            "Depoya_Gelen_Miktar_z": z[j, w].X
+        }
+        for j in J
+        for w in W
+        if z[j, w].X > 0.01
+    ]
+
+    x_results = [
+        {
+            "Lokasyon": i,
+            "Stok Kodu": j,
+            "Hafta": w,
+            "Kalan_Stok_x": x[i, j, w].X
+        }
+        for i in I
+        for j in J
+        for w in W
+        if x[i, j, w].X > 0.01
+    ]
+
+    supplier_results = [
+        {
+            "Tedarikci": s,
+            "Hafta": w,
+            "Tedarikciden_Siparis_Verildi_mi_u": u[s, w].X
+        }
+        for s in S
+        for w in W
+        if u[s, w].X > 0.01
+    ]
+
+    arrival_results = [
+        {
+            "Stok Kodu": j,
+            "Hafta": w,
+            "Arrival_Input": amount
+        }
+        for (j, w), amount in Arrival.items()
+        if j in J
+    ]
+
+    df_q = pd.DataFrame(q_results)
+    df_v = pd.DataFrame(v_results)
+    df_z = pd.DataFrame(z_results)
+    df_x = pd.DataFrame(x_results)
+    df_u = pd.DataFrame(supplier_results)
+    df_arrival_out = pd.DataFrame(arrival_results)
+
+    # ========================================================
+    # WEEKLY INVENTORY OUTPUT FOR VRP PREPARATION
+    #
+    # Inventory modeli haftalık çalışır.
+    # Bu yüzden bu çıktı günlük VRP input'u değildir.
+    #
+    # Format:
+    # store | product | week | weekly_quantity_ijw | req_product_ijw
+    #
+    # Daha sonra bu haftalık quantity değerleri ayrı bir heuristic ile
+    # day_id bazında günlük VRP input'una dönüştürülecek.
+    # ========================================================
+
+    weekly_vrp_rows = []
+
+    for i in I:
+        if i == DEPOT_ID:
+            continue
+
+        store_clean = normalize_store_name(i)
+
+        for j in J:
+            for w in W:
+                weekly_quantity = int(round(q[i, j, w].X))
+
+                original_week_value = week_to_date_map.get(w, w)
+
+                try:
+                    week_value = pd.to_datetime(original_week_value)
+                except Exception:
+                    week_value = original_week_value
+
+                req_product = 1 if weekly_quantity > 0 else 0
+
+                weekly_vrp_rows.append({
+                    "store": store_clean,
+                    "product": str(j),
+                    "week": week_value,
+                    "weekly_quantity_ijw": weekly_quantity,
+                    "req_product_ijw": req_product
+                })
+
+    df_weekly_vrp_input = pd.DataFrame(weekly_vrp_rows)
+
+    df_weekly_vrp_input = df_weekly_vrp_input[
+        ["store", "product", "week", "weekly_quantity_ijw", "req_product_ijw"]
+    ]
+
+    df_weekly_vrp_input = df_weekly_vrp_input.sort_values(
+        by=["store", "product", "week"]
+    ).reset_index(drop=True)
+
+    df_weekly_vrp_positive = df_weekly_vrp_input[
+        df_weekly_vrp_input["weekly_quantity_ijw"] > 0
+    ].copy()
+
+    print("\nHaftalık VRP hazırlık input'u oluşturuldu.")
+    print(df_weekly_vrp_input.head(20))
+
+    print("\nHaftalık VRP input - sadece sevkiyat olan satırlar:")
+    print(df_weekly_vrp_positive.head(20))
+
+    # ========================================================
+    # OBJECTIVE BREAKDOWN
+    # ========================================================
+
+    supplier_fixed_cost_value = sum(
+        o.get(s, 0) * u[s, w].X
+        for s in S
+        for w in W
+    )
+
+    purchasing_cost_value = sum(
+        p.get(j, 0) * v[j, w].X
+        for j in J
+        for w in W
+    )
+
+    holding_cost_value = sum(
+        h.get(j, 0) * x[i, j, w].X
+        for i in I
+        for j in J
+        for w in W
+    )
+
+    store_penalty_value = sum(
+        Pen.get(j, 0) * x[i, j, w].X
+        for i in I
+        if i != DEPOT_ID
+        for j in J
+        for w in W
+    )
+
+    df_objective = pd.DataFrame([
+        {"Cost Component": "Supplier fixed ordering cost", "Value": supplier_fixed_cost_value},
+        {"Cost Component": "Purchasing cost", "Value": purchasing_cost_value},
+        {"Cost Component": "Holding cost", "Value": holding_cost_value},
+        {"Cost Component": "Store holding penalty", "Value": store_penalty_value},
+        {"Cost Component": "Total objective", "Value": model.objVal},
+    ])
+
+    # ========================================================
+    # EXCEL OUTPUT
+    # ========================================================
+
+    output_file = "Minycenter_Inventory_Weekly_Output.xlsx"
+
+    with pd.ExcelWriter(output_file) as writer:
+        df_parameter_check.to_excel(writer, sheet_name="Parameter_Check", index=False)
+        df_objective.to_excel(writer, sheet_name="Objective_Breakdown", index=False)
+
+        if not df_q.empty:
+            df_q.to_excel(writer, sheet_name="Magaza_Siparisleri_q", index=False)
+
+        if not df_v.empty:
+            df_v.to_excel(writer, sheet_name="Tedarikci_Siparisleri_v", index=False)
+
+        if not df_z.empty:
+            df_z.to_excel(writer, sheet_name="Depoya_Gelen_z", index=False)
+
+        if not df_x.empty:
+            df_x.to_excel(writer, sheet_name="Donem_Sonu_Stok_x", index=False)
+
+        if not df_u.empty:
+            df_u.to_excel(writer, sheet_name="Tedarikci_Kullanim_u", index=False)
+
+        if not df_arrival_out.empty:
+            df_arrival_out.to_excel(writer, sheet_name="Arrival_Input", index=False)
+
+        if not df_weekly_vrp_input.empty:
+            df_weekly_vrp_input.to_excel(writer, sheet_name="Weekly_VRP_Input", index=False)
+
+        if not df_weekly_vrp_positive.empty:
+            df_weekly_vrp_positive.to_excel(writer, sheet_name="Weekly_VRP_Positive", index=False)
+
+        if len(missing_price) > 0:
+            pd.DataFrame({"Missing_Price_Product": missing_price}).to_excel(
+                writer, sheet_name="Missing_Price", index=False
+            )
+
+        if len(missing_holding) > 0:
+            pd.DataFrame({"Missing_Holding_Product": missing_holding}).to_excel(
+                writer, sheet_name="Missing_Holding", index=False
+            )
+
+        if len(unclassified_products) > 0:
+            pd.DataFrame({"Unclassified_Product": unclassified_products}).to_excel(
+                writer, sheet_name="Unclassified_Products", index=False
+            )
+
+    print(f"\nSonuçlar '{output_file}' dosyasına kaydedildi.")
+
+    if IN_COLAB:
+        files.download(output_file)
+
+elif model.status == GRB.INFEASIBLE:
+    print("\nModel INFEASIBLE çıktı. Kısıtlar arasında çakışma var.")
+    print("IIS raporu oluşturuluyor...")
+
+    model.computeIIS()
+    model.write("Minycenter_Inventory_Infeasible.ilp")
+
+    print("Hata raporu 'Minycenter_Inventory_Infeasible.ilp' dosyasına kaydedildi.")
+
+    if IN_COLAB:
+        files.download("Minycenter_Inventory_Infeasible.ilp")
+
+elif model.status == GRB.UNBOUNDED:
+    print("\nModel UNBOUNDED çıktı. Amaç fonksiyonu sınırsız olabilir.")
+
+elif model.status == GRB.INF_OR_UNBD:
+    print("\nModel INFEASIBLE veya UNBOUNDED olabilir.")
+    print("Daha net görmek için DualReductions kapatılıp tekrar çözülebilir.")
+
+else:
+    print(f"\nModel optimal değil. Durum kodu: {model.status}")
