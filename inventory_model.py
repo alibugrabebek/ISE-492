@@ -87,7 +87,7 @@ if IN_COLAB:
     file_path = list(uploaded_data.keys())[0]
     print("Parametre dosyası yüklendi:", file_path)
 else:
-    file_path = "envdata-1.xlsx"
+    file_path = "envdata1.xlsx"
 
 # ============================================================
 # 2. EXCEL'DEN VERİLERİ OKUMA
@@ -189,7 +189,7 @@ def clean_location(x):
         s.upper()
         .replace("_", " ")
         .replace("İ", "I")
-        .replace("İ", "I")
+        .replace("İ", "I")
         .replace("Ğ", "G")
         .replace("Ü", "U")
         .replace("Ş", "S")
@@ -215,7 +215,7 @@ def normalize_store_name(x):
 
     s = (
         s.replace("İ", "I")
-         .replace("İ", "I")
+         .replace("İ", "I")
          .replace("Ğ", "G")
          .replace("Ü", "U")
          .replace("Ş", "S")
@@ -372,7 +372,7 @@ df_supplier_match = df_supplier_match.dropna(subset=["supplier", "product"])
 df_arrivals = df_arrivals.dropna(subset=["product", "week"])
 
 # ============================================================
-# 7. WEEK_START'I 1, 2, 3, 4, 5 ŞEKLİNE ÇEVİR
+# 7. WEEK_START'I 1, 2, 3, 4 ŞEKLİNE ÇEVİR
 # ============================================================
 
 unique_dates = sorted(list(df_demand["week_start"].dropna().unique()))
@@ -765,43 +765,59 @@ model.addConstrs(
     name="C9_safety_stock"
 )
 
-# Big-M parametresi
-M_j = {
-    j: max(
-        1000,
-        int(
-            df_demand[df_demand["product"] == j]["demand"].sum()
-            + df_ss[df_ss["product"] == j]["safety_stock"].sum()
-            + df_initial[df_initial["product"] == j]["initial_stock"].sum()
-        )
-    )
-    for j in J
-}
-
 # ------------------------------------------------------------
 # C10: Fixed Cost of Supplier
-# v_jw <= M * u_sw
-# If supplier s is not used in week w, no product from that supplier can be ordered.
+#
+# Birinci kısıt: bir tedarikçiden o hafta herhangi bir miktar
+# sipariş edilirse (v_jw > 0), o tedarikçinin ikili değişkeni
+# u_sw aktive olmak zorundadır. M_j ürüne özgü büyük sayıdır.
+#   v_jw <= M_j * u_sw            for s, j in Js, w
+#
+# İkinci kısıt (ters yön): u_sw ancak o tedarikçiye ait en az
+# bir ürün o hafta sipariş edilmişse 1 olabilir.
+#   sum_{j in Js} v_jw >= u_sw    for s, w
 # ------------------------------------------------------------
 
+# Big-M değerleri (ürüne özgü M_j)
+M_order = {}
+for j in J:
+    total_demand_j = sum(
+        Demand.get((i, j, w), 0)
+        for i in I
+        for w in W
+    )
+
+    total_ss_j = sum(
+        ss.get((i, j), 0)
+        for i in I
+    )
+
+    depot_cap_j = cap.get((DEPOT_ID, j), 0)
+
+    M_order[j] = max(total_demand_j + total_ss_j + depot_cap_j, 1)
+
+# C10a (üst): v_jw <= M_j * u_sw
 model.addConstrs(
     (
-        v[j,w] <= M_j[j]*u[s,w]
+        v[j, w] <= M_order[j] * u[s, w]
         for s in S
         for j in J_s.get(s, [])
         for w in W
     ),
-    name="C10_supplier_fixed_cost"
+    name="C10a_supplier_activation_upper"
 )
+
+# C10b (alt): sum_{j in Js} v_jw >= u_sw
 model.addConstrs(
-(
-    gp.quicksum(v[j,w] for j in J_s[s])
-    >= u[s,w]
-    for s in S
-    for w in W
-),
-name="supplier_used_if_order"
+    (
+        gp.quicksum(v[j, w] for j in J_s.get(s, [])) >= u[s, w]
+        for s in S
+        for w in W
+        if len(J_s.get(s, [])) > 0
+    ),
+    name="C10b_supplier_activation_lower"
 )
+
 # ------------------------------------------------------------
 # C11: No delivery for the warehouse
 # q_1jw = 0
@@ -815,7 +831,6 @@ model.addConstrs(
     ),
     name="C11_no_delivery_for_warehouse"
 )
-
 
 # ------------------------------------------------------------
 # C13: Past orders for products from domestic suppliers
@@ -928,14 +943,14 @@ if model.status == GRB.OPTIMAL:
     ]
 
     v_results = [
-      {
-          "Stok Kodu": j,
-          "Hafta": w,
-          "Tedarikci_Siparisi_v": v[j, w].X
-      }
-      for j in J
-      for w in W
-      if v[j, w].X > 0.01
+        {
+            "Stok Kodu": j,
+            "Hafta": w,
+            "Tedarikci_Siparisi_v": v[j, w].X
+        }
+        for j in J
+        for w in W
+        if v[j, w].X > 0.01
     ]
 
     z_results = [
